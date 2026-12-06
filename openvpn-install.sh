@@ -130,11 +130,15 @@ run_cmd() {
 	# Display the command being run
 	echo -e "${COLOR_DIM}> $*${COLOR_RESET}"
 	_log_to_file "[CMD] $*"
+	local ret
 	if [[ $VERBOSE -eq 1 ]]; then
 		if [[ -n "$LOG_FILE" ]]; then
 			"$@" 2>&1 | tee -a "$LOG_FILE"
+			# Use the command's exit status, not tee's
+			ret=${PIPESTATUS[0]}
 		else
 			"$@"
+			ret=$?
 		fi
 	else
 		if [[ -n "$LOG_FILE" ]]; then
@@ -142,14 +146,14 @@ run_cmd() {
 		else
 			"$@" >/dev/null 2>&1
 		fi
+		ret=$?
 	fi
-	local ret=$?
 	if [[ $ret -eq 0 ]]; then
 		log_debug "$desc completed successfully"
 	else
 		log_error "$desc failed with exit code $ret"
 	fi
-	return $ret
+	return "$ret"
 }
 
 # Run a command that must succeed, exit on failure
@@ -3063,6 +3067,25 @@ function installOpenVPN() {
 		fi
 	fi
 
+	# Choose the firewall backend before installing packages, so servers that
+	# already use firewalld or nftables don't get the iptables package.
+	FIREWALLD_PORT_ZONE=""
+	if systemctl is-active --quiet firewalld; then
+		FIREWALL_BACKEND=firewalld
+		# Open the port in the public interface's zone. Interfaces without a
+		# zone of their own use the default zone.
+		if [[ -n $NIC ]]; then
+			FIREWALLD_PORT_ZONE=$(firewall-cmd --get-zone-of-interface="$NIC" 2>/dev/null || true)
+		fi
+		if [[ -z $FIREWALLD_PORT_ZONE || $FIREWALLD_PORT_ZONE == 'no zone' ]]; then
+			FIREWALLD_PORT_ZONE=$(firewall-cmd --get-default-zone)
+		fi
+	elif systemctl is-active --quiet nftables; then
+		FIREWALL_BACKEND=nftables
+	else
+		FIREWALL_BACKEND=iptables
+	fi
+
 	# If OpenVPN isn't installed yet, install it. This script is more-or-less
 	# idempotent on multiple runs, but will only install OpenVPN from upstream
 	# the first time.
@@ -3074,20 +3097,28 @@ function installOpenVPN() {
 
 		log_info "Installing OpenVPN and dependencies..."
 		# socat is used for communicating with the OpenVPN management interface (client disconnect on revoke)
+		local -a firewall_packages=()
+		if [[ $FIREWALL_BACKEND == 'iptables' ]]; then
+			if [[ $OS == 'fedora' ]]; then
+				firewall_packages=(iptables-nft)
+			else
+				firewall_packages=(iptables)
+			fi
+		fi
 		if [[ $OS =~ (debian|ubuntu) ]]; then
-			run_cmd_fatal "Installing OpenVPN" apt-get install -y openvpn iptables openssl curl ca-certificates tar dnsutils socat
+			run_cmd_fatal "Installing OpenVPN" apt-get install -y openvpn "${firewall_packages[@]}" openssl curl ca-certificates tar dnsutils socat
 		elif [[ $OS == 'centos' ]]; then
-			run_cmd_fatal "Installing OpenVPN" yum install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat 'policycoreutils-python*'
+			run_cmd_fatal "Installing OpenVPN" yum install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat 'policycoreutils-python*'
 		elif [[ $OS == 'oracle' ]]; then
-			run_cmd_fatal "Installing OpenVPN" yum install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat policycoreutils-python-utils
+			run_cmd_fatal "Installing OpenVPN" yum install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat policycoreutils-python-utils
 		elif [[ $OS == 'amzn2023' ]]; then
-			run_cmd_fatal "Installing OpenVPN" dnf install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat
+			run_cmd_fatal "Installing OpenVPN" dnf install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat
 		elif [[ $OS == 'fedora' ]]; then
-			run_cmd_fatal "Installing OpenVPN" dnf install -y openvpn iptables-nft openssl ca-certificates curl tar bind-utils socat policycoreutils-python-utils
+			run_cmd_fatal "Installing OpenVPN" dnf install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat policycoreutils-python-utils
 		elif [[ $OS == 'opensuse' ]]; then
-			run_cmd_fatal "Installing OpenVPN" zypper install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat
+			run_cmd_fatal "Installing OpenVPN" zypper install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat
 		elif [[ $OS == 'arch' ]]; then
-			run_cmd_fatal "Installing OpenVPN" pacman --needed --noconfirm -Syu openvpn iptables openssl ca-certificates curl tar bind socat
+			run_cmd_fatal "Installing OpenVPN" pacman --needed --noconfirm -Syu openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind socat
 		fi
 
 		# Verify ChaCha20-Poly1305 compatibility if selected
@@ -3245,7 +3276,7 @@ function installOpenVPN() {
 	# Move all the generated files
 	log_info "Copying certificates..."
 	if [[ $AUTH_MODE == "pki" ]]; then
-		run_cmd_fatal "Copying certificates to /etc/openvpn/server" cp pki/ca.crt pki/private/ca.key "pki/issued/$SERVER_NAME.crt" "pki/private/$SERVER_NAME.key" /etc/openvpn/server/easy-rsa/pki/crl.pem /etc/openvpn/server
+		run_cmd_fatal "Copying certificates to /etc/openvpn/server" cp pki/ca.crt "pki/issued/$SERVER_NAME.crt" "pki/private/$SERVER_NAME.key" /etc/openvpn/server/easy-rsa/pki/crl.pem /etc/openvpn/server
 		# Make cert revocation list readable for non-root
 		run_cmd "Setting CRL permissions" chmod 644 /etc/openvpn/server/crl.pem
 	else
@@ -3277,8 +3308,11 @@ function installOpenVPN() {
 		echo "user $OPENVPN_USER
 group $OPENVPN_GROUP" >>/etc/openvpn/server/server.conf
 	fi
-	echo "persist-key
-persist-tun
+	# OpenVPN 2.7 always keeps keys in memory and warns about persist-key
+	if ! openvpnVersionAtLeast "2.7"; then
+		echo "persist-key" >>/etc/openvpn/server/server.conf
+	fi
+	echo "persist-tun
 keepalive 10 120
 topology subnet" >>/etc/openvpn/server/server.conf
 
@@ -3288,11 +3322,7 @@ topology subnet" >>/etc/openvpn/server/server.conf
 
 	# IPv6 server directive (only if clients get IPv6)
 	if [[ $CLIENT_IPV6 == "y" ]]; then
-		{
-			echo "server-ipv6 ${VPN_SUBNET_IPV6}/112"
-			echo "tun-ipv6"
-			echo "push tun-ipv6"
-		} >>/etc/openvpn/server/server.conf
+		echo "server-ipv6 ${VPN_SUBNET_IPV6}/112" >>/etc/openvpn/server/server.conf
 	fi
 
 	# ifconfig-pool-persist is incompatible with duplicate-cn
@@ -3495,9 +3525,10 @@ key $SERVER_NAME.key
 auth $HMAC_ALG
 cipher $CIPHER
 ignore-unknown-option data-ciphers
-data-ciphers $CIPHER
-ncp-ciphers $CIPHER
-tls-server
+data-ciphers $CIPHER"
+		# ncp-ciphers is the OpenVPN 2.4 name; 2.5+ treats it as data-ciphers and warns
+		openvpnVersionAtLeast "2.5" || echo "ncp-ciphers $CIPHER"
+		echo "tls-server
 tls-version-min $TLS_VERSION_MIN"
 		[[ $AUTH_MODE == "pki" ]] && echo "remote-cert-tls client"
 		echo "tls-cipher $CC_CIPHER
@@ -3509,15 +3540,9 @@ verb 3"
 	} >>/etc/openvpn/server/server.conf
 
 	# Record installer-owned policy so firewall rules can be removed exactly.
-	if systemctl is-active --quiet firewalld; then
-		FIREWALL_BACKEND=firewalld
-	elif systemctl is-active --quiet nftables; then
-		FIREWALL_BACKEND=nftables
-	else
-		FIREWALL_BACKEND=iptables
-	fi
 	{
 		echo "FIREWALL_BACKEND=$FIREWALL_BACKEND"
+		echo "FIREWALLD_PORT_ZONE=$FIREWALLD_PORT_ZONE"
 		echo "ROUTE_INTERNET=$ROUTE_INTERNET"
 		echo "CLIENT_TO_CLIENT=$CLIENT_TO_CLIENT"
 		echo "LOCAL_NETWORKS=$LOCAL_NETWORKS"
@@ -3536,6 +3561,9 @@ verb 3"
 	if [[ $OPENVPN_USER != "nobody" ]]; then
 		log_info "Setting ownership for OpenVPN user..."
 		chown -R "$OPENVPN_USER:$OPENVPN_GROUP" /etc/openvpn/server
+		# OpenVPN doesn't read the PKI directory. Keep the CA and client
+		# private keys owned by root.
+		chown -R root:root /etc/openvpn/server/easy-rsa
 		chown "$OPENVPN_USER:$OPENVPN_GROUP" /var/log/openvpn
 	fi
 	chown root:root /etc/openvpn/server/openvpn-install.conf
@@ -3644,7 +3672,7 @@ verb 3"
 		# destination rules to forwarded traffic; zone rich rules alone only
 		# govern traffic addressed to the server.
 		log_info "firewalld detected, using firewall-cmd..."
-		run_cmd_fatal "Adding OpenVPN port to firewalld" firewall-cmd --permanent --add-port="$PORT/$PROTOCOL"
+		run_cmd_fatal "Adding OpenVPN port to firewalld zone $FIREWALLD_PORT_ZONE" firewall-cmd --permanent --zone="$FIREWALLD_PORT_ZONE" --add-port="$PORT/$PROTOCOL"
 		run_cmd_fatal "Creating OpenVPN firewalld zone" firewall-cmd --permanent --new-zone=openvpn-install
 		run_cmd_fatal "Creating OpenVPN firewalld policy" firewall-cmd --permanent --new-policy=openvpn-egress
 		run_cmd_fatal "Setting OpenVPN policy ingress" firewall-cmd --permanent --policy=openvpn-egress --add-ingress-zone=openvpn-install
@@ -3983,7 +4011,6 @@ WantedBy=multi-user.target" >/etc/systemd/system/iptables-openvpn.service
 dev tun
 resolv-retry infinite
 nobind
-persist-key
 persist-tun"
 		[[ $AUTH_MODE == "pki" ]] && echo "remote-cert-tls server
 verify-x509-name $SERVER_NAME name"
@@ -3992,7 +4019,6 @@ auth-nocache
 cipher $CIPHER
 ignore-unknown-option data-ciphers
 data-ciphers $CIPHER
-ncp-ciphers $CIPHER
 tls-client
 tls-version-min $TLS_VERSION_MIN
 tls-cipher $CC_CIPHER
@@ -4059,8 +4085,8 @@ function setClientConfigPermissions() {
 	if [[ -n "$owner" ]]; then
 		local owner_group
 		owner_group=$(id -gn "$owner")
-		chmod go-rw "$filepath"
-		chown "$owner:$owner_group" "$filepath"
+		# -h changes the path itself, even if it was replaced with a symlink
+		chown -h "$owner:$owner_group" "$filepath"
 	fi
 }
 
@@ -4087,8 +4113,18 @@ function writeClientConfig() {
 		clientFilePath="$homeDir/$client.ovpn"
 	fi
 
-	# Generate the .ovpn config file
-	generateClientConfig "$client" "$clientFilePath"
+	# The .ovpn file contains the client's private key. Remove any existing
+	# file or symlink, then create a new file that only its owner can read.
+	# noclobber (set -C) stops the shell from overwriting a file that
+	# another user creates at this path after the rm.
+	rm -f "$clientFilePath"
+	if ! (
+		umask 077
+		set -C
+		generateClientConfig "$client" "$clientFilePath"
+	); then
+		log_fatal "Failed to write client config to $clientFilePath"
+	fi
 
 	# Set proper ownership and permissions if client matches a system user
 	local clientOwner
@@ -4131,8 +4167,8 @@ function generateClientConfig() {
 	fi
 
 	# Generate the custom client.ovpn
-	run_cmd "Creating client config" cp /etc/openvpn/server/client-template.txt "$filepath"
 	{
+		cat /etc/openvpn/server/client-template.txt
 		if [[ $auth_mode == "pki" ]]; then
 			# PKI mode: include CA certificate
 			echo "<ca>"
@@ -4193,7 +4229,7 @@ function generateClientConfig() {
 			echo "</tls-auth>"
 			;;
 		esac
-	} >>"$filepath"
+	} >"$filepath"
 }
 
 # Helper function to get the current auth mode
@@ -5063,6 +5099,7 @@ function removeOpenVPN() {
 		if [[ -f $install_config ]]; then
 			has_policy_manifest=y
 			FIREWALL_BACKEND=$(grep '^FIREWALL_BACKEND=' "$install_config" | cut -d= -f2-)
+			FIREWALLD_PORT_ZONE=$(grep '^FIREWALLD_PORT_ZONE=' "$install_config" | cut -d= -f2- || true)
 			ROUTE_INTERNET=$(grep '^ROUTE_INTERNET=' "$install_config" | cut -d= -f2-)
 			CLIENT_TO_CLIENT=$(grep '^CLIENT_TO_CLIENT=' "$install_config" | cut -d= -f2-)
 			LOCAL_NETWORKS=$(grep '^LOCAL_NETWORKS=' "$install_config" | cut -d= -f2-)
@@ -5082,7 +5119,11 @@ function removeOpenVPN() {
 		# Remove firewall rules
 		log_info "Removing firewall rules..."
 		if systemctl is-active --quiet firewalld && { [[ $has_policy_manifest == 'y' && $FIREWALL_BACKEND == 'firewalld' ]] || { [[ $has_policy_manifest == 'n' ]] && firewall-cmd --list-ports | grep -q "$PORT/$PROTOCOL_BASE"; }; }; then
-			run_cmd "Removing OpenVPN port from firewalld" firewall-cmd --permanent --remove-port="$PORT/$PROTOCOL_BASE"
+			# Installs from before FIREWALLD_PORT_ZONE was recorded used the default zone.
+			if [[ -z ${FIREWALLD_PORT_ZONE:-} ]]; then
+				FIREWALLD_PORT_ZONE=$(firewall-cmd --get-default-zone)
+			fi
+			run_cmd "Removing OpenVPN port from firewalld zone $FIREWALLD_PORT_ZONE" firewall-cmd --permanent --zone="$FIREWALLD_PORT_ZONE" --remove-port="$PORT/$PROTOCOL_BASE"
 			if [[ $has_policy_manifest == 'y' ]]; then
 				firewall-cmd --permanent --delete-policy=openvpn-egress 2>/dev/null || true
 				firewall-cmd --permanent --delete-zone=openvpn-install 2>/dev/null || true
