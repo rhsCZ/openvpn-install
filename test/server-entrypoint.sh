@@ -9,6 +9,9 @@ if command -v apt-get >/dev/null; then
 	/opt/test/apt-lock-wait.sh /opt/openvpn-install.sh
 fi
 /opt/test/ipv6-router-advertisement.sh /opt/openvpn-install.sh
+if command -v nft >/dev/null; then
+	/opt/test/nftables-drop-warning.sh /opt/openvpn-install.sh
+fi
 
 # With VERBOSE=1, run_cmd pipes the command's output through tee. It must still
 # return the command's exit status, not tee's.
@@ -100,6 +103,8 @@ export VPN_GATEWAY
 # Access policy configuration
 ROUTE_INTERNET="${ROUTE_INTERNET:-y}"
 CLIENT_TO_CLIENT="${CLIENT_TO_CLIENT:-n}"
+# PROTOCOL: udp or tcp
+PROTOCOL="${PROTOCOL:-udp}"
 LOCAL_NETWORKS="${LOCAL_NETWORKS:-}"
 POLICY_E2E="${POLICY_E2E:-}"
 
@@ -136,6 +141,7 @@ INSTALL_CMD+=(--dns unbound)
 INSTALL_CMD+=(--subnet-ipv4 "$VPN_SUBNET_IPV4")
 INSTALL_CMD+=(--mtu 1400)
 INSTALL_CMD+=(--client testclient)
+INSTALL_CMD+=(--protocol "$PROTOCOL")
 
 if [ "$ROUTE_INTERNET" = "n" ]; then
 	INSTALL_CMD+=(--no-route-internet)
@@ -924,12 +930,14 @@ elif systemctl is-active --quiet nftables; then
 		echo "FAIL: nftables split-tunnel default drop is missing"
 		exit 1
 	fi
-	# Verify include in nftables.conf
-	if grep -q 'include.*/etc/nftables/openvpn.nft' /etc/nftables.conf; then
-		echo "PASS: OpenVPN rules included in nftables.conf"
+	# The rules must be in the file that nftables.service loads at boot
+	NFTABLES_CONF=$(systemctl show -p ExecStart --value nftables | grep -oE -- '-f [^ ;]+' | tail -n 1 | cut -d' ' -f2)
+	if grep -q 'include.*/etc/nftables/openvpn.nft' "$NFTABLES_CONF"; then
+		echo "PASS: OpenVPN rules included in $NFTABLES_CONF"
 	else
-		echo "FAIL: OpenVPN rules not included in nftables.conf"
-		cat /etc/nftables.conf 2>&1 || true
+		echo "FAIL: OpenVPN rules not included in ${NFTABLES_CONF:-the nftables.service config}"
+		systemctl show -p ExecStart --value nftables
+		cat "$NFTABLES_CONF" 2>&1 || true
 		exit 1
 	fi
 else
@@ -1132,10 +1140,27 @@ fi
 
 echo "=== Server Status Tests PASSED ==="
 
+# Another user's .ovpn file with the same name, which revoke must keep
+mkdir -p /home/otheruser
+printf 'client\nremote vpn.example.com 1194\n' >"/home/otheruser/$REVOKE_CLIENT.ovpn"
+
 # Now revoke the certificate (this should auto-disconnect the client via management interface)
 echo "Revoking certificate for '$REVOKE_CLIENT' (should auto-disconnect client)..."
 REVOKE_OUTPUT="/tmp/revoke-output.log"
 (bash /opt/openvpn-install.sh client revoke "$REVOKE_CLIENT" --force) 2>&1 | tee "$REVOKE_OUTPUT" || true
+
+if [ -e "/root/$REVOKE_CLIENT.ovpn" ]; then
+	echo "FAIL: Revoke kept the generated /root/$REVOKE_CLIENT.ovpn"
+	exit 1
+fi
+echo "PASS: Revoke removed the generated client config"
+if [ -f "/home/otheruser/$REVOKE_CLIENT.ovpn" ]; then
+	echo "PASS: Revoke kept another .ovpn file with the same name"
+	rm -rf /home/otheruser
+else
+	echo "FAIL: Revoke removed /home/otheruser/$REVOKE_CLIENT.ovpn, which it did not generate"
+	exit 1
+fi
 
 if grep -q "Certificate for client $REVOKE_CLIENT revoked" "$REVOKE_OUTPUT"; then
 	echo "PASS: Certificate for '$REVOKE_CLIENT' revoked successfully"
@@ -1462,10 +1487,47 @@ fi
 
 echo "=== Management Interface Tests PASSED ==="
 
+# =====================================================
+# Test uninstall (last, the client has finished)
+# =====================================================
+echo ""
+echo "=== Testing Uninstall ==="
+
+# A .ovpn file that the installer did not generate must stay
+printf 'client\nremote vpn.example.com 1194\n' >/root/other-provider.ovpn
+
+# Without a terminal, a forced uninstall must not wait for an answer
+UNINSTALL_OUTPUT="/tmp/uninstall-output.log"
+if timeout 300 bash /opt/openvpn-install.sh uninstall --force </dev/null >"$UNINSTALL_OUTPUT" 2>&1; then
+	echo "PASS: uninstall --force finished without a terminal"
+else
+	echo "FAIL: uninstall --force failed or did not finish"
+	tail -30 "$UNINSTALL_OUTPUT"
+	exit 1
+fi
+
+if [ -e /etc/openvpn/server ] || systemctl is-active --quiet openvpn-server@server; then
+	echo "FAIL: OpenVPN is still installed or running after uninstall"
+	exit 1
+fi
+echo "PASS: OpenVPN server removed"
+
+if [ -e /root/testclient.ovpn ]; then
+	echo "FAIL: uninstall kept the generated /root/testclient.ovpn"
+	exit 1
+fi
+if [ ! -f /root/other-provider.ovpn ]; then
+	echo "FAIL: uninstall removed /root/other-provider.ovpn, which it did not generate"
+	exit 1
+fi
+echo "PASS: uninstall removed only the generated client configs"
+
+# The installer installed Unbound in this container, so --force removes it
+if command -v unbound >/dev/null || [ -e /etc/unbound ]; then
+	echo "FAIL: uninstall --force kept the Unbound package that the installer installed"
+	exit 1
+fi
+echo "PASS: uninstall --force removed Unbound"
+
 echo ""
 echo "=== All Tests PASSED ==="
-
-# Server tests complete - systemd keeps the container running via /sbin/init
-# OpenVPN service (openvpn-server@server) continues independently
-echo "Server tests complete. Container will remain running via systemd."
-echo "OpenVPN is managed by: systemctl status openvpn-server@server"

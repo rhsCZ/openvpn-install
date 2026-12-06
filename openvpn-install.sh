@@ -314,7 +314,7 @@ show_uninstall_help() {
 		Usage: $SCRIPT_NAME uninstall [options]
 
 		Options:
-			-f, --force   Skip confirmation prompt
+			-f, --force   Skip confirmation prompts (removes Unbound only if the installer installed it)
 
 		Examples:
 			$SCRIPT_NAME uninstall
@@ -1578,6 +1578,7 @@ cmd_uninstall() {
 
 	if [[ $force == true ]]; then
 		REMOVE=y
+		UNINSTALL_FORCE=y
 	fi
 
 	removeOpenVPN
@@ -2233,6 +2234,55 @@ function ipv6RouterAdvertisementSysctl() {
 	done
 }
 
+# Prints the file that nftables.service loads: /etc/nftables.conf on Debian and
+# Arch, /etc/sysconfig/nftables.conf on Fedora and RHEL, and
+# /etc/nftables/rules/main.nft on openSUSE. Reads it from the unit's ExecStart,
+# which also covers overrides.
+function nftablesConfigFile() {
+	local exec_start
+	exec_start=$(systemctl cat nftables 2>/dev/null | grep '^ExecStart=.' | tail -n 1)
+	local file_option='-f[[:space:]]+([^[:space:];"'\'']+)'
+	local include_statement='include[[:space:]]+"([^"]+)"'
+	if [[ $exec_start =~ $file_option || $exec_start =~ $include_statement ]]; then
+		echo "${BASH_REMATCH[1]}"
+	else
+		echo /etc/nftables.conf
+	fi
+}
+
+# Prints "<family> <table> <chain> <hook>" for each input or forward chain
+# outside the OpenVPN tables whose policy drops packets
+function nftablesDropChains() {
+	nft list chains 2>/dev/null | awk '
+		$1 == "table" { family = $2; table = $3 }
+		$1 == "chain" { chain = $2 }
+		match($0, /hook (input|forward)/) && /policy drop/ && table != "openvpn" && table != "openvpn-nat" {
+			print family, table, chain, substr($0, RSTART + 5, RLENGTH - 5)
+		}'
+}
+
+# In nftables, an accept only ends the chain it is in. Another table that
+# drops by default still drops OpenVPN traffic, so tell the admin which rules
+# to add there.
+function warnAboutNftablesDropChains() {
+	local drop_chains family table chain hook
+	drop_chains=$(nftablesDropChains)
+	[[ -n $drop_chains ]] || return 0
+
+	log_warn "Other nftables chains drop traffic by default. The OpenVPN rules can't override them, so clients may fail to connect or reach the internet."
+	log_warn "Allow OpenVPN in these chains, and add the same rules to your nftables config so they persist after a reboot:"
+	while read -r family table chain hook; do
+		if [[ $hook == input ]]; then
+			log_warn "  nft insert rule $family $table $chain $PROTOCOL dport $PORT accept"
+			log_warn "  nft insert rule $family $table $chain iifname \"tun*\" accept"
+		else
+			# A drop in the OpenVPN forward chain is final, so the access policy still applies
+			log_warn "  nft insert rule $family $table $chain iifname \"tun*\" accept"
+			log_warn "  nft insert rule $family $table $chain oifname \"tun*\" ct state established,related accept"
+		fi
+	done <<<"$drop_chains"
+}
+
 function installOpenVPNRepo() {
 	log_info "Setting up official OpenVPN repository..."
 
@@ -2335,6 +2385,8 @@ function installUnbound() {
 		elif [[ $OS == "arch" ]]; then
 			run_cmd_fatal "Installing Unbound" pacman -Syu --noconfirm unbound
 		fi
+		# Lets a forced uninstall remove Unbound only when this script installed it
+		echo "UNBOUND_INSTALLED=y" >>/etc/openvpn/server/openvpn-install.conf
 	fi
 
 	# Configure Unbound for OpenVPN (runs whether freshly installed or pre-existing)
@@ -3192,11 +3244,11 @@ function installOpenVPN() {
 
 		# Check Data Channel Offload (DCO) availability
 		if isDCOAvailable; then
-			# Check if configuration is DCO-compatible (udp or udp6)
-			if [[ $PROTOCOL =~ ^udp ]] && [[ $CIPHER =~ (GCM|CHACHA20-POLY1305) ]]; then
+			# DCO needs an AEAD cipher. On Linux it works with both UDP and TCP.
+			if [[ $CIPHER =~ (GCM|CHACHA20-POLY1305) ]]; then
 				log_info "Data Channel Offload (DCO) is available and will be used for improved performance"
 			else
-				log_info "Data Channel Offload (DCO) is available but not enabled (requires UDP, AEAD cipher)"
+				log_info "Data Channel Offload (DCO) is available but not enabled (requires an AEAD cipher)"
 			fi
 		else
 			log_info "Data Channel Offload (DCO) is not available (requires OpenVPN 2.7 and Linux 6.16+, or the ovpn-dco kernel module)"
@@ -3895,10 +3947,16 @@ verb 3"
 			} >>/etc/nftables/openvpn.nft
 		fi
 
-		if ! grep -q 'include.*/etc/nftables/openvpn.nft' /etc/nftables.conf; then
-			run_cmd_fatal "Adding include to nftables.conf" sh -c 'echo "include \"/etc/nftables/openvpn.nft\"" >> /etc/nftables.conf'
+		# Load the rules at boot from the file that nftables.service reads
+		local nftables_conf
+		nftables_conf=$(nftablesConfigFile)
+		if ! grep -qs 'include.*/etc/nftables/openvpn.nft' "$nftables_conf"; then
+			log_info "Adding the OpenVPN rules to $nftables_conf"
+			run_cmd_fatal "Creating nftables config directory" mkdir -p "$(dirname "$nftables_conf")"
+			echo 'include "/etc/nftables/openvpn.nft"' >>"$nftables_conf" || log_fatal "Failed to update $nftables_conf"
 		fi
 		run_cmd_fatal "Reloading nftables" systemctl reload nftables
+		warnAboutNftablesDropChains
 	else
 		# Use iptables for systems without firewalld or nftables
 		run_cmd_fatal "Creating iptables directory" mkdir -p /etc/iptables
@@ -4208,6 +4266,26 @@ function writeClientConfig() {
 
 	# Export path for caller to use
 	GENERATED_CONFIG_PATH="$clientFilePath"
+}
+
+# Prints a client's certificate, or nothing if the client has none
+function clientCertificate() {
+	awk '/BEGIN/,/END CERTIFICATE/' "/etc/openvpn/server/easy-rsa/pki/issued/$1.crt" 2>/dev/null
+}
+
+# Removes <client>.ovpn from /root and home directories when the file contains
+# the given certificate, so only files this script generated are removed.
+# Another .ovpn file with the same name, such as a VPN provider's, stays.
+# Usage: removeClientConfigFiles <client_name> <certificate>
+function removeClientConfigFiles() {
+	local client="$1" cert="$2" file
+	[[ -n $cert ]] || return 0
+	for file in "/root/$client.ovpn" /home/*/"$client.ovpn"; do
+		# Skip symlinks, which could point the check at another file
+		if [[ -f $file && ! -L $file && $(<"$file") == *"$cert"* ]]; then
+			run_cmd "Removing $file" rm -f "$file"
+		fi
+	done
 }
 
 # Helper function to regenerate the CRL after certificate changes
@@ -4832,6 +4910,10 @@ function revokeClient() {
 		auth_mode=$(cat AUTH_MODE_GENERATED)
 	fi
 
+	# Read the certificate before Easy-RSA moves it out of pki/issued
+	local client_cert
+	client_cert=$(clientCertificate "$CLIENT")
+
 	log_info "Revoking certificate for $CLIENT..."
 
 	if [[ $auth_mode == "pki" ]]; then
@@ -4854,8 +4936,7 @@ function revokeClient() {
 		fi
 	fi
 
-	run_cmd "Removing client config from /home" find /home/ -maxdepth 2 -name "$CLIENT.ovpn" -delete
-	run_cmd "Removing client config from /root" rm -f "/root/$CLIENT.ovpn"
+	removeClientConfigFiles "$CLIENT" "$client_cert"
 	run_cmd "Removing IP assignment" sed -i "/^$CLIENT,.*/d" /etc/openvpn/server/ipp.txt
 
 	# Disconnect the client if currently connected
@@ -5124,6 +5205,17 @@ function removeUnbound() {
 			sed -i '/^include: "\/etc\/unbound\/unbound\.conf\.d\/\*\.conf"$/d' /etc/unbound/unbound.conf
 	fi
 
+	# A forced uninstall can't ask. Unbound may serve other clients when it was
+	# installed before OpenVPN, so only remove it when this script installed it.
+	if [[ -z $REMOVE_UNBOUND && $UNINSTALL_FORCE == y ]]; then
+		if [[ $UNBOUND_INSTALLED == y ]]; then
+			REMOVE_UNBOUND=y
+		else
+			log_info "Keeping Unbound: it was installed before OpenVPN or by an older version of this script."
+			REMOVE_UNBOUND=n
+		fi
+	fi
+
 	until [[ $REMOVE_UNBOUND =~ (y|n) ]]; do
 		log_info "If you were already using Unbound before installing OpenVPN, I removed the configuration related to OpenVPN."
 		read -rp "Do you want to completely remove Unbound? [y/n]: " -e REMOVE_UNBOUND
@@ -5180,6 +5272,7 @@ function removeOpenVPN() {
 			LOCAL_NETWORKS=$(grep '^LOCAL_NETWORKS=' "$install_config" | cut -d= -f2-)
 			CLIENT_IPV4=$(grep '^CLIENT_IPV4=' "$install_config" | cut -d= -f2-)
 			CLIENT_IPV6=$(grep '^CLIENT_IPV6=' "$install_config" | cut -d= -f2-)
+			UNBOUND_INSTALLED=$(grep '^UNBOUND_INSTALLED=' "$install_config" | cut -d= -f2- || true)
 			VPN_GATEWAY_IPV4="${VPN_SUBNET_IPV4%.*}.1"
 			VPN_GATEWAY_IPV6="${VPN_SUBNET_IPV6}1"
 		fi
@@ -5219,7 +5312,13 @@ function removeOpenVPN() {
 			nft delete table inet openvpn 2>/dev/null || true
 			nft delete table ip openvpn-nat 2>/dev/null || true
 			nft delete table ip6 openvpn-nat 2>/dev/null || true
-			run_cmd "Removing include from nftables.conf" sed -i '/include.*openvpn\.nft/d' /etc/nftables.conf
+			# Older versions always used /etc/nftables.conf
+			local nftables_conf
+			for nftables_conf in "$(nftablesConfigFile)" /etc/nftables.conf; do
+				if [[ -f $nftables_conf ]]; then
+					run_cmd "Removing include from $nftables_conf" sed -i '/include.*openvpn\.nft/d' "$nftables_conf"
+				fi
+			done
 			run_cmd "Removing nftables rules file" rm -f /etc/nftables/openvpn.nft
 		elif [[ $has_policy_manifest == 'y' && $FIREWALL_BACKEND == 'iptables' && -f /etc/systemd/system/iptables-openvpn.service ]] || [[ $has_policy_manifest == 'n' && -f /etc/systemd/system/iptables-openvpn.service ]]; then
 			# iptables was used
@@ -5274,8 +5373,12 @@ function removeOpenVPN() {
 		fi
 
 		# Cleanup
-		run_cmd "Removing client configs from /home" find /home/ -maxdepth 2 -name "*.ovpn" -delete
-		run_cmd "Removing client configs from /root" find /root/ -maxdepth 1 -name "*.ovpn" -delete
+		local cert_file client
+		for cert_file in /etc/openvpn/server/easy-rsa/pki/issued/*.crt; do
+			[[ -f $cert_file ]] || continue
+			client=$(basename "$cert_file" .crt)
+			removeClientConfigFiles "$client" "$(clientCertificate "$client")"
+		done
 		run_cmd "Removing /etc/openvpn" rm -rf /etc/openvpn
 		run_cmd "Removing OpenVPN docs" rm -rf /usr/share/doc/openvpn*
 		run_cmd "Removing sysctl config" rm -f /etc/sysctl.d/99-openvpn.conf
