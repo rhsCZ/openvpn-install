@@ -5,6 +5,10 @@ echo "=== OpenVPN Server Container ==="
 
 /opt/test/interactive-install-routing.sh /opt/openvpn-install.sh
 /opt/test/local-network-detection.sh /opt/openvpn-install.sh
+if command -v apt-get >/dev/null; then
+	/opt/test/apt-lock-wait.sh /opt/openvpn-install.sh
+fi
+/opt/test/ipv6-router-advertisement.sh /opt/openvpn-install.sh
 
 # With VERBOSE=1, run_cmd pipes the command's output through tee. It must still
 # return the command's exit status, not tee's.
@@ -60,7 +64,7 @@ wait_for_file() {
 	local description="$2"
 	local timeout="${3:-$WAIT_TIMEOUT_SIGNAL}"
 
-	wait_until "$description" "$timeout" 2 test -f "$path"
+	wait_until "$description" "$timeout" 1 test -f "$path"
 }
 
 # Configuration for install
@@ -240,6 +244,18 @@ else
 		/etc/openvpn/server/server-fingerprint
 	)
 fi
+# The script changes directory during install. The whole install must still
+# be logged to the file in the directory it was started from.
+if ! grep -q "\[CMD\] systemctl enable openvpn-server@server" /root/openvpn-install.log; then
+	echo "FAIL: /root/openvpn-install.log is missing the end of the install"
+	tail -5 /root/openvpn-install.log || true
+	exit 1
+fi
+if [ -e /etc/openvpn/server/easy-rsa/openvpn-install.log ]; then
+	echo "FAIL: Part of the install was logged to /etc/openvpn/server/easy-rsa/openvpn-install.log"
+	exit 1
+fi
+echo "PASS: The whole install is logged to /root/openvpn-install.log"
 # The .ovpn file contains the client's private key
 if [ "$(stat -c %a /root/testclient.ovpn)" != "600" ]; then
 	echo "FAIL: /root/testclient.ovpn should have mode 600, got $(stat -c %a /root/testclient.ovpn)"
@@ -733,9 +749,6 @@ for i in $(seq 1 30); do
 	sleep 1
 done
 
-# Allow routing to stabilize after renewal restart
-sleep 3
-
 cp /root/testclient.ovpn /shared/client.ovpn
 sed -i 's/^remote .*/remote openvpn-server 1194/' /shared/client.ovpn
 touch /shared/renewal-config-ready
@@ -999,10 +1012,6 @@ if [ "$TUN_READY" = false ]; then
 	exit 1
 fi
 
-# Allow routing tables to stabilize
-echo "Allowing routing to stabilize..."
-sleep 3
-
 # =====================================================
 # Test certificate revocation functionality
 # =====================================================
@@ -1043,6 +1052,49 @@ touch /shared/revoke-client-config-ready
 echo "Waiting for client to connect with '$REVOKE_CLIENT' certificate..."
 wait_for_file /shared/revoke-client-connected "revoke test client connection" "$WAIT_TIMEOUT_CONNECT"
 echo "PASS: Client connected with '$REVOKE_CLIENT' certificate"
+
+# =====================================================
+# Test data channel offload and key exchange
+# =====================================================
+echo ""
+echo "=== Testing DCO and Key Exchange ==="
+
+# The installer's DCO message must match what OpenVPN does. With DCO, tun0
+# is an ovpn device instead of a tun device.
+if ip -d link show tun0 | grep -qw ovpn; then
+	DCO_IN_USE=y
+else
+	DCO_IN_USE=n
+fi
+if grep -q "DCO) is available and will be used" "$INSTALL_OUTPUT" && [ "$DCO_IN_USE" = "n" ]; then
+	echo "FAIL: Installer reported DCO as available, but OpenVPN does not use it"
+	journalctl -u openvpn-server@server --no-pager | grep -iE "dco|setpcap" || true
+	exit 1
+fi
+if grep -q "DCO) is not available" "$INSTALL_OUTPUT" && [ "$DCO_IN_USE" = "y" ]; then
+	echo "FAIL: Installer reported DCO as unavailable, but OpenVPN uses it"
+	exit 1
+fi
+echo "PASS: DCO detection matches OpenVPN (DCO in use: $DCO_IN_USE)"
+
+# OpenVPN 2.7 logs the negotiated group as "key agreement: <group>". When the
+# server's OpenSSL is 3.5+, it must pick the hybrid post-quantum group,
+# because the Ubuntu 26.04 test client offers it.
+NEGOTIATED_GROUP=$(journalctl -u openvpn-server@server --no-pager | grep -o "key agreement: [^ ,]*" | tail -1 | cut -d' ' -f3)
+SERVER_OPENSSL=$(openvpn --version | sed -n 's/^library versions: OpenSSL \([0-9.]*\).*/\1/p')
+if [ -z "$NEGOTIATED_GROUP" ]; then
+	echo "SKIP: OpenVPN $(openvpn --version | head -1 | awk '{print $2}') does not log the key agreement group"
+elif [ -n "$SERVER_OPENSSL" ] && [ "$(printf '%s\n' 3.5 "$SERVER_OPENSSL" | sort -V | head -1)" = "3.5" ]; then
+	if [ "$NEGOTIATED_GROUP" = "X25519MLKEM768" ]; then
+		echo "PASS: Key exchange uses X25519MLKEM768 with OpenSSL $SERVER_OPENSSL"
+	else
+		echo "FAIL: Expected X25519MLKEM768 with OpenSSL $SERVER_OPENSSL, got $NEGOTIATED_GROUP"
+		grep "^tls-groups" /etc/openvpn/server/server.conf
+		exit 1
+	fi
+else
+	echo "PASS: Key exchange uses $NEGOTIATED_GROUP with OpenSSL ${SERVER_OPENSSL:-unknown}"
+fi
 
 # =====================================================
 # Test server status command
@@ -1336,7 +1388,11 @@ else
 fi
 
 # Verify the log file doesn't contain the passphrase
-if [ -f /opt/openvpn-install.log ] && grep -q "$TEST_PASSPHRASE" /opt/openvpn-install.log; then
+if [ ! -s /root/openvpn-install.log ]; then
+	echo "FAIL: Log file /root/openvpn-install.log is missing or empty"
+	exit 1
+fi
+if grep -q "$TEST_PASSPHRASE" /root/openvpn-install.log; then
 	echo "FAIL: Passphrase was leaked in log file!"
 	exit 1
 else
@@ -1393,8 +1449,8 @@ fi
 
 # Test that we can communicate with the management interface
 echo "Testing management interface communication..."
-MGMT_STATUS=$(echo "status" | socat - UNIX-CONNECT:"$MGMT_SOCKET" 2>&1 | head -20)
-if echo "$MGMT_STATUS" | grep -q "CLIENT LIST"; then
+MGMT_STATUS=$(echo "status 2" | socat - UNIX-CONNECT:"$MGMT_SOCKET" 2>&1 | head -20)
+if echo "$MGMT_STATUS" | grep -q "^HEADER,CLIENT_LIST"; then
 	echo "PASS: Management interface is responsive"
 	echo "Status output:"
 	echo "$MGMT_STATUS"

@@ -175,20 +175,40 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Load the ovpn kernel module
+        # Containers share the runner's kernel. Loading ovpn lets OpenVPN 2.7
+        # servers use Data Channel Offload, like on a real server.
+        run: sudo modprobe ovpn
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # The image layers only hold test tooling. OpenVPN itself is installed by
+      # the script when the container starts, so caching doesn't hide changes
+      # in OpenVPN packages or repositories.
       - name: Build server image
-        run: |
-          docker build \
-            --build-arg BASE_IMAGE=${{ matrix.os.image }} \
-            --build-arg ENABLE_FIREWALLD=${{ matrix.os.enable_firewalld && 'y' || 'n' }} \
-            --build-arg ENABLE_NFTABLES=${{ matrix.os.enable_nftables && 'y' || 'n' }} \
-            -t openvpn-server \
-            -f test/Dockerfile.server .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: test/Dockerfile.server
+          tags: openvpn-server
+          load: true
+          build-args: |
+            BASE_IMAGE=${{ matrix.os.image }}
+            ENABLE_FIREWALLD=${{ matrix.os.enable_firewalld && 'y' || 'n' }}
+            ENABLE_NFTABLES=${{ matrix.os.enable_nftables && 'y' || 'n' }}
+          cache-from: type=gha,scope=server-${{ matrix.os.image }}-${{ matrix.os.enable_firewalld && 'firewalld' || '' }}${{ matrix.os.enable_nftables && 'nftables' || '' }}
+          cache-to: type=gha,mode=max,scope=server-${{ matrix.os.image }}-${{ matrix.os.enable_firewalld && 'firewalld' || '' }}${{ matrix.os.enable_nftables && 'nftables' || '' }}
 
       - name: Build client image
-        run: docker build -t openvpn-client -f test/Dockerfile.client .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: test/Dockerfile.client
+          tags: openvpn-client
+          load: true
+          cache-from: type=gha,scope=client
+          cache-to: type=gha,mode=max,scope=client
 
       - name: Create Docker network
         run: docker network create --subnet=172.28.0.0/24 vpn-test
@@ -362,12 +382,36 @@ jobs:
           docker logs openvpn-client
           exit 1
 
+      - name: Check server test result
+        # The server runs its own checks in openvpn-test.service. Some of them
+        # run after the client has finished, so wait for the service to end.
+        run: |
+          for _ in {1..60}; do
+            STATE="$(docker exec openvpn-server systemctl show -p ActiveState --value openvpn-test.service)"
+            RESULT="$(docker exec openvpn-server systemctl show -p Result --value openvpn-test.service)"
+            echo "openvpn-test.service: $STATE ($RESULT)"
+            if [ "$STATE" = "active" ] && [ "$RESULT" = "success" ]; then
+              exit 0
+            fi
+            if [ "$STATE" = "failed" ] || [ "$RESULT" != "success" ]; then
+              docker exec openvpn-server journalctl -u openvpn-test.service --no-pager -o cat | grep -E "^FAIL:" || true
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "Timeout waiting for server tests"
+          exit 1
+
       - name: Show server logs
         if: always()
         run: |
           docker logs openvpn-server 2>&1 || true
           echo "=== openvpn-install.log ==="
           docker exec openvpn-server cat /opt/openvpn-install.log 2>/dev/null || echo "Log file not found"
+
+      - name: Show server test results
+        if: always()
+        run: docker exec openvpn-server journalctl -u openvpn-test.service --no-pager -o cat 2>&1 | grep -E "^(PASS|FAIL|SKIP):" || true
 
       - name: Show systemd journal logs
         if: always()
@@ -392,11 +436,3 @@ jobs:
         run: |
           docker logs openvpn-client 2>&1 || true
           docker logs policy-peer 2>&1 || true
-
-      - name: Cleanup
-        if: always()
-        run: |
-          docker stop openvpn-server openvpn-client policy-peer policy-lan-target 2>/dev/null || true
-          docker rm openvpn-server openvpn-client policy-peer policy-lan-target 2>/dev/null || true
-          docker network rm vpn-test policy-lan 2>/dev/null || true
-          docker volume rm shared-config 2>/dev/null || true

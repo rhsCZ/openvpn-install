@@ -45,6 +45,17 @@ RUN if command -v apt-get >/dev/null; then \
         && zypper clean -a; \
     fi
 
+# Download packages in parallel when the installer runs dnf.
+# Skip kmod-ovpn: the container runs on the host kernel, so building the
+# DCO module with DKMS and regenerating the initramfs is wasted time.
+RUN if [ -f /etc/dnf/dnf.conf ]; then \
+        printf '%s\n' "max_parallel_downloads=10" "excludepkgs=kmod-ovpn" >> /etc/dnf/dnf.conf; \
+    fi
+
+# Nothing configures systemd-networkd in the container, so its wait-online
+# service would delay network-online.target (and OpenVPN) by 2 minutes
+RUN systemctl mask systemd-networkd-wait-online.service
+
 # Enable firewalld if requested (must be done after systemd is available)
 RUN if [ "$ENABLE_FIREWALLD" = "y" ] && command -v firewall-cmd >/dev/null; then \
         systemctl enable firewalld; \
@@ -70,7 +81,9 @@ COPY test/server-entrypoint.sh /entrypoint.sh
 COPY test/validate-output.sh /opt/test/validate-output.sh
 COPY test/interactive-install-routing.sh /opt/test/interactive-install-routing.sh
 COPY test/local-network-detection.sh /opt/test/local-network-detection.sh
-RUN chmod +x /entrypoint.sh /opt/test/validate-output.sh /opt/test/interactive-install-routing.sh /opt/test/local-network-detection.sh
+COPY test/apt-lock-wait.sh /opt/test/apt-lock-wait.sh
+COPY test/ipv6-router-advertisement.sh /opt/test/ipv6-router-advertisement.sh
+RUN chmod +x /entrypoint.sh /opt/test/validate-output.sh /opt/test/interactive-install-routing.sh /opt/test/local-network-detection.sh /opt/test/ipv6-router-advertisement.sh /opt/test/apt-lock-wait.sh
 
 # Create systemd service for the test script
 # PassEnvironment passes Docker env vars (-e) from PID 1 to the service
